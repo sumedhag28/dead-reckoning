@@ -147,6 +147,17 @@ def main() -> int:
         help="test = genuinely held out, never used for training or checkpoint selection",
     )
     parser.add_argument("--out", default=None, help="optional path to write a JSON report")
+    parser.add_argument(
+        "--max-origin-gps-accuracy-m",
+        type=float,
+        default=30.0,
+        help="skip recordings whose first (origin) GPS fix accuracy is worse than this. "
+        "GPS takes a few seconds to lock a good fix, and the origin fix sets the whole "
+        "trajectory's reference point (dr_core.datasets.load_own_recording) -- a poor "
+        "origin corrupts the entire ground truth, not just its start, which is "
+        "indistinguishable from a bad model/PDR result unless filtered out. Set to a "
+        "large number to disable.",
+    )
     args = parser.parse_args()
 
     if args.data is None and args.oxiod_data is None:
@@ -185,9 +196,30 @@ def main() -> int:
         print("evaluate_model: no recordings with ground truth", file=sys.stderr)
         return EXIT_USAGE
 
+    # Split on the UNFILTERED with_truth, exactly as train.py does -- the seeded
+    # shuffle's result depends on the input list's length and order, so filtering
+    # before this point would silently stop reconstructing train.py's actual split.
     train_recs, val_recs, test_recs = split_by_trajectory(with_truth, seed=seed)
     split_map = {"train": train_recs, "val": val_recs, "test": test_recs, "all": with_truth}
     target_recs = split_map[args.split]
+
+    # NOW filter for ground-truth quality, within the already-determined split.
+    kept_recs: list[Recording] = []
+    for recording in target_recs:
+        origin_fix = recording.gps[0] if recording.gps else None
+        if origin_fix is not None and origin_fix.accuracy_m > args.max_origin_gps_accuracy_m:
+            print(
+                f"evaluate_model: excluding {recording.meta.session_id} -- origin GPS "
+                f"accuracy {origin_fix.accuracy_m:.1f}m exceeds "
+                f"--max-origin-gps-accuracy-m {args.max_origin_gps_accuracy_m}m "
+                "(GPS had not locked a good fix yet; the whole ground-truth trajectory "
+                "is built relative to this point)",
+                file=sys.stderr,
+            )
+            continue
+        kept_recs.append(recording)
+    target_recs = kept_recs
+
     print(f"evaluate_model: evaluating {len(target_recs)} '{args.split}' recordings (seed={seed})")
 
     results: list[dict[str, object]] = []
